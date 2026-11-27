@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.0.1"
 DEFAULT_HOSTNAME="ds-ids"
 DEFAULT_BRIDGE="vmbr0"
 DEFAULT_IP="192.168.88.210/24"
@@ -220,6 +220,10 @@ done
 log "Instalowanie Suricaty i narzędzi..."
 pct exec "$CTID" -- bash -lc 'set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y --no-install-recommends ca-certificates curl jq tcpdump iproute2 python3-yaml suricata suricata-update'
 
+# Debian may enable/start the packaged service during installation. Stop it immediately:
+# this sensor must remain passive and must not capture the LXC's ordinary eth0 traffic.
+pct exec "$CTID" -- bash -lc 'systemctl disable --now suricata.service >/dev/null 2>&1 || true'
+
 log "Konfigurowanie HOME_NET, reguł ET OPEN i logowania..."
 pct exec "$CTID" -- env IDS_HOME_NET="$HOME_NET" bash -s <<'IN_CONTAINER'
 set -Eeuo pipefail
@@ -231,10 +235,131 @@ import re, sys
 p = Path('/etc/suricata/suricata.yaml')
 s = p.read_text()
 network = sys.argv[1]
-new_line = f'HOME_NET: "[{network}]"'
-s2, count = re.subn(r'(?m)^HOME_NET:\s*.*$', new_line, s, count=1)
-if count != 1:
-    raise SystemExit('Nie znaleziono głównego wpisu HOME_NET w suricata.yaml; przerwano bez dalszej modyfikacji.')
+# Debian's packaged Suricata YAML nests HOME_NET under vars/address-groups,
+# so the active key is indented. Ignore commented examples and require exactly one active key.
+pattern = re.compile(r'(?m)^([ \\t]+)HOME_NET:[ \\t]*.*
+
+# Verify that the Debian-packaged configuration enables EVE JSON output.
+python3 - <<'PY'
+import yaml
+from pathlib import Path
+cfg = yaml.safe_load(Path('/etc/suricata/suricata.yaml').read_text())
+outputs = cfg.get('outputs', []) if isinstance(cfg, dict) else []
+found = False
+for item in outputs:
+    if isinstance(item, dict) and isinstance(item.get('eve-log'), dict):
+        eve = item['eve-log']
+        if eve.get('enabled') is True and eve.get('filename', 'eve.json'):
+            found = True
+            break
+if not found:
+    raise SystemExit('EVE JSON nie jest aktywne w /etc/suricata/suricata.yaml; przerwano.')
+PY
+
+suricata-update enable-source et/open
+suricata-update
+
+# Validate the generated configuration. Do not start live capture until its source is configured.
+suricata -T -c /etc/suricata/suricata.yaml
+
+# Ensure package service stays stopped until the dedicated packet source is configured.
+systemctl disable --now suricata.service >/dev/null 2>&1 || true
+
+cat >/usr/local/sbin/ds-ids-update-rules <<'UPDATER'
+#!/bin/sh
+set -eu
+/usr/bin/suricata-update >>/var/log/suricata/update.log 2>&1
+if systemctl is-active --quiet suricata.service; then
+  /usr/bin/suricatasc -c ruleset-reload-nonblocking >>/var/log/suricata/update.log 2>&1 || systemctl reload suricata.service
+fi
+UPDATER
+chmod 0755 /usr/local/sbin/ds-ids-update-rules
+
+cat >/etc/systemd/system/ds-ids-rules-update.service <<'UNIT'
+[Unit]
+Description=Update Suricata IDS rules
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ds-ids-update-rules
+UNIT
+
+cat >/etc/systemd/system/ds-ids-rules-update.timer <<'UNIT'
+[Unit]
+Description=Daily Suricata rules update
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now ds-ids-rules-update.timer
+
+mkdir -p /var/log/suricata /var/lib/suricata/pcap-in
+chown -R suricata:suricata /var/log/suricata /var/lib/suricata
+
+printf '\nSURICATA_VERSION='; suricata --build-info | sed -n '1,2p' | tr '\n' ' '; printf '\n'
+printf 'HOME_NET=%s\n' "$IDS_HOME_NET"
+printf 'ET_OPEN_RULES='; test -s /var/lib/suricata/rules/suricata.rules && wc -l </var/lib/suricata/rules/suricata.rules || echo 0
+printf 'CONFIG_TEST=PASS\n'
+printf 'SURICATA_SERVICE='; systemctl is-active suricata.service || true
+IN_CONTAINER
+
+log "Instalacja zakończona."
+cat <<EOF
+
+============================================================
+DataSerwis IDS – kontener gotowy do dalszej konfiguracji
+============================================================
+CTID:       $CTID
+Hostname:   $HOSTNAME
+Adres:      $IP_CIDR
+HOME_NET:   $HOME_NET
+
+Wejście do kontenera:
+  pct enter $CTID
+
+Kontrola konfiguracji:
+  suricata -T -c /etc/suricata/suricata.yaml
+
+Reguły ET OPEN:
+  /var/lib/suricata/rules/suricata.rules
+
+Logi (po uruchomieniu analizy):
+  /var/log/suricata/eve.json
+  /var/log/suricata/fast.log
+
+Aktualizacja reguł:
+  systemctl status ds-ids-rules-update.timer
+  systemctl start ds-ids-rules-update.service
+
+WAŻNE:
+- Suricata jest zainstalowana i skonfigurowana, ale jej usługa pozostaje zatrzymana.
+- Nie skonfigurowano jeszcze interfejsu live-capture ani odbiornika TZSP.
+- Nie dodano żadnych reguł firewall, NFQUEUE, DROP ani automatycznej blacklisty.
+- Kontener jest nieuprzywilejowany; do pasywnego odbioru TZSP/PCAP nie powinien wymagać
+  dostępu do surowego interfejsu hosta. Etap odbioru pakietów skonfigurujemy osobno.
+============================================================
+EOF
+)
+matches = list(pattern.finditer(s))
+if len(matches) != 1:
+    raise SystemExit(
+        f'Oczekiwano dokładnie jednego aktywnego, wciętego HOME_NET; znaleziono: {len(matches)}. '
+        'Plik pozostawiono bez zmian.'
+    )
+backup = p.with_suffix(p.suffix + '.ds-ids.bak')
+if not backup.exists():
+    backup.write_text(s)
+new_line = f'{matches[0].group(1)}HOME_NET: "[{network}]"'
+s2 = pattern.sub(lambda m: new_line, s, count=1)
 p.write_text(s2)
 PY
 
